@@ -234,56 +234,37 @@ class LiveCameraLocalizer:
             except Exception:
                 detected_signs = []
 
-        if detected_signs:
-            sign_set = set(detected_signs)
-            for rec in ocr_records or []:
-                norm = normalize_sign_text(rec.get("normalized_text") or rec.get("text") or "")
-                if norm in sign_set and rec.get("nearest_node_id"):
-                    ocr_matched_node = str(rec["nearest_node_id"])
-                    break
-            if ocr_matched_node is None and indoor_map is not None:
-                for lid, loc in indoor_map.locations.items():
-                    if normalize_sign_text(loc["name"]) in sign_set:
-                        ocr_matched_node = lid
-                        break
-
-        # Optional QR location-anchor fallback/boost cue
-        qr_payload: str | None = None
-        qr_matched_node: str | None = None
-        if self.config.use_qr_cue and indoor_map is not None:
+        eligible = {
+            k: v for k, v in (indoor_map.locations if indoor_map else {}).items() if not floor or v["floor"] == floor
+        }
+        signs = set(detected_signs)
+        matches = {
+            rec["nearest_node_id"]
+            for rec in ocr_records or []
+            if rec.get("admin_confirmed")
+            and rec.get("nearest_node_id") in eligible
+            and normalize_sign_text(rec.get("normalized_text") or "") in signs
+        }
+        matches.update(k for k, v in eligible.items() if normalize_sign_text(v["name"]) in signs)
+        ocr_matched_node = next(iter(matches)) if len(matches) == 1 else None
+        qr_payload = qr_matched_node = None
+        if self.config.use_qr_cue and eligible:
             qr_det = detect_qr_anchor(frame_rgb)
-            if qr_det is not None:
+            if qr_det:
                 qr_payload = qr_det.payload
-                norm_qr = qr_det.payload.strip().upper()
-                start_tok = norm_qr.split("->", 1)[0].strip() if "->" in norm_qr else norm_qr
-                for lid, loc in indoor_map.locations.items():
-                    loc_qr = str(loc.get("qr_code", "")).strip().upper()
-                    loc_name = str(loc.get("name", "")).strip().upper()
-                    if (loc_qr and loc_qr in {norm_qr, start_tok}) or loc_name in {norm_qr, start_tok}:
-                        qr_matched_node = lid
-                        break
+                tokens = {qr_payload.strip().upper(), qr_payload.split("->")[0].strip().upper()} - {""}
+                ids = [k for k, v in eligible.items() if str(v.get("qr_code") or "").strip().upper() in tokens]
+                if len(ids) == 1:
+                    qr_matched_node = ids[0]
 
         if pose.localized and pose.position_xyz is not None:
-            if indoor_map is not None and (
-                not pose.nearest_node_id or pose.nearest_node_id not in indoor_map.locations
-            ):
+            if indoor_map is not None:
                 pose.nearest_node_id = _nearest_graph_node(pose.position_xyz, indoor_map, floor=floor)
-            if qr_matched_node:
-                if pose.nearest_node_id == qr_matched_node:
-                    pose.confidence = round(min(1.0, pose.confidence + 0.12), 4)
-                    pose.reason += f" Confirmed by QR anchor ({qr_payload})."
-                elif pose.confidence < 0.70:
-                    pose.nearest_node_id = qr_matched_node
-                    pose.confidence = round(min(1.0, pose.confidence + 0.10), 4)
-                    pose.reason += f" Node anchored by QR code ({qr_payload})."
-            if ocr_matched_node:
-                if pose.nearest_node_id == ocr_matched_node:
-                    pose.confidence = round(min(1.0, pose.confidence + self.config.ocr_boost), 4)
-                    pose.reason += f" Confirmed by live OCR sign ({', '.join(detected_signs)})."
-                elif pose.confidence < 0.65:
-                    pose.nearest_node_id = ocr_matched_node
-                    pose.confidence = round(min(1.0, pose.confidence + self.config.ocr_boost * 0.7), 4)
-                    pose.reason += f" Node guided by live OCR sign ({', '.join(detected_signs)})."
+            if qr_matched_node and pose.nearest_node_id != qr_matched_node:
+                pose.localized = False
+                pose.reason = "Conflicting QR and visual positions. Scan again."
+            elif pose.nearest_node_id and pose.nearest_node_id in (qr_matched_node, ocr_matched_node):
+                pose.confidence = min(1.0, pose.confidence + self.config.ocr_boost)
         elif qr_matched_node and indoor_map is not None and qr_matched_node in indoor_map.locations:
             loc = indoor_map.locations[qr_matched_node]
             pose = PoseResult(
@@ -301,22 +282,6 @@ class LiveCameraLocalizer:
                 reason=f"Localized via QR code anchor ({qr_payload}).",
                 candidates=pose.candidates,
             )
-        elif ocr_matched_node and indoor_map is not None and ocr_matched_node in indoor_map.locations:
-            # OCR sign alone can provide coarse topological fallback if geometry failed due to tight framing
-            loc = indoor_map.locations[ocr_matched_node]
-            if loc.get("x") is not None and loc.get("y") is not None:
-                pose = PoseResult(
-                    localized=True,
-                    position_xyz=np.array([float(loc["x"]), float(loc["y"]), float(loc.get("z") or 0.0)]),
-                    heading_deg=self.pose_filter.last_heading_deg or 0.0,
-                    confidence=0.42,
-                    inliers=pose.inliers,
-                    good_matches=pose.good_matches,
-                    nearest_node_id=ocr_matched_node,
-                    reason=f"Localized via live room signage OCR ({', '.join(detected_signs)}).",
-                    candidates=pose.candidates,
-                )
-
         if pose.localized and pose.confidence < self.config.min_confidence:
             pose = PoseResult(
                 localized=False,

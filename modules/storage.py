@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import threading
 import io
 import json
 import logging
@@ -136,6 +137,7 @@ class StorageManager:
         self.calib_dir = Path(calib_dir)
         self.backups_dir = Path(backups_dir)
         self.default_actor_role = default_actor_role
+        self._local = threading.local()
         self._init_storage()
 
     def _check_admin(self, actor_role: str | None) -> None:
@@ -153,6 +155,8 @@ class StorageManager:
                 conn.executescript(SCHEMA_SQL)
                 apply_migrations(conn)
         except sqlite3.DatabaseError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) not in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
+                raise
             # Back up a corrupted database file so the app can recover cleanly.
             backup_path = self.db_path.with_suffix(f".corrupt.{uuid.uuid4().hex[:6]}.db")
             try:
@@ -166,7 +170,24 @@ class StorageManager:
                 raise StorageError(f"Failed to initialize storage at {self.db_path}: {inner_exc}") from exc
 
     @contextmanager
+    def transaction(self):
+        """Share a transaction across storage calls on the same worker thread."""
+        if getattr(self._local, "conn", None) is not None:
+            yield self._local.conn
+            return
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._local.conn = conn
+            try:
+                yield conn
+            finally:
+                self._local.conn = None
+
+    @contextmanager
     def _connect(self):
+        if getattr(self._local, "conn", None) is not None:
+            yield self._local.conn
+            return
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
@@ -882,7 +903,7 @@ class StorageManager:
         if env is None:
             raise ValueError(f"Environment not found: {environment_id}")
         slam_maps = self.list_slam_maps(environment_id)
-        any_calibrated = any(bool(m.get("is_scale_calibrated")) for m in slam_maps)
+        any_calibrated = bool(slam_maps) and all(bool(m.get("is_scale_calibrated")) for m in slam_maps)
         scale_factor = float(slam_maps[0]["scale_factor"]) if slam_maps else 1.0
         indoor_map = IndoorMap(
             name=env["name"],
@@ -960,6 +981,9 @@ class StorageManager:
         json_text: str,
         new_name: str | None = None,
         actor_role: str | None = None,
+        *,
+        remap=None,
+        maps=None,
     ) -> dict[str, Any]:
         self._check_admin(actor_role)
         try:
@@ -983,7 +1007,7 @@ class StorageManager:
             actor_role=actor_role,
         )
         env_id = created_env["environment_id"]
-        id_map: dict[str, str] = {}
+        id_map = remap if remap is not None else {}
 
         try:
             for item in data["locations"]:
@@ -1001,11 +1025,14 @@ class StorageManager:
                     y=item.get("y"),
                     z=item.get("z"),
                     qr_code=str(item.get("qr_code") or ""),
+                    map_id=(maps or {}).get(item.get("map_id"), ""),
+                    confirmed=bool(item.get("confirmed", True)),
+                    node_source=item.get("node_source", "manual"),
                     actor_role=actor_role,
                 )
                 if old_id:
                     id_map[old_id] = created_loc["location_id"]
-                id_map[loc_name] = created_loc["location_id"]
+                id_map.setdefault(loc_name, created_loc["location_id"])
 
             for edge in data["connections"]:
                 raw_src = str(edge.get("source_id") or edge.get("source") or "")
@@ -1023,6 +1050,9 @@ class StorageManager:
                     bidirectional=bool(edge.get("bidirectional", True)),
                     accessible=bool(edge.get("accessible", True)),
                     notes=str(edge.get("notes") or ""),
+                    confirmed=bool(edge.get("confirmed", True)),
+                    disabled=bool(edge.get("disabled", False)),
+                    node_source=edge.get("node_source", "manual"),
                     actor_role=actor_role,
                 )
         except Exception:
@@ -1272,7 +1302,12 @@ class StorageManager:
         meta = self.get_slam_map(map_id)
         if meta is None:
             raise ValueError(f"SLAM map not found: {map_id}")
-        return load_map_artifacts(meta["map_dir"])
+        result = load_map_artifacts(meta["map_dir"])
+        with self._connect() as conn:
+            links = dict(conn.execute("SELECT keyframe_id,node_id FROM slam_keyframes WHERE map_id=?", (map_id,)))
+        for frame in result.keyframes:
+            frame.node_id = links.get(frame.keyframe_id, frame.node_id)
+        return result
 
     def update_slam_map_scale(
         self,
@@ -1286,7 +1321,9 @@ class StorageManager:
         meta = self.get_slam_map(map_id)
         if meta is None:
             raise ValueError(f"SLAM map not found: {map_id}")
-        save_map_artifacts(map_result, meta["map_dir"])
+        ratio = map_result.scale_factor / meta["scale_factor"]
+        new_dir = self.maps_dir / ("scaled_" + uuid.uuid4().hex)
+        save_map_artifacts(map_result, new_dir)
         now = _utc_now()
         with self._connect() as conn:
             conn.execute(
@@ -1304,15 +1341,33 @@ class StorageManager:
                     map_id,
                 ),
             )
-            # Also update auto-generated location coordinates and edge weights from scaled map
+            conn.execute("UPDATE slam_maps SET map_dir=? WHERE map_id=?", (str(new_dir), map_id))
+            conn.execute("UPDATE locations SET x=x*?, y=y*?, z=z*? WHERE map_id=?", (ratio, ratio, ratio, map_id))
+            conn.execute(
+                """UPDATE connections SET distance=distance*?
+                WHERE source_id IN (SELECT location_id FROM locations WHERE map_id=?)
+                AND target_id IN (SELECT location_id FROM locations WHERE map_id=?)""",
+                (ratio, map_id, map_id),
+            )
+            for oid, raw in conn.execute(
+                "SELECT ocr_id,position_xyz_json FROM ocr_detections WHERE map_id=?", (map_id,)
+            ).fetchall():
+                conn.execute(
+                    "UPDATE ocr_detections SET position_xyz_json=? WHERE ocr_id=?",
+                    (json.dumps([v * ratio for v in json.loads(raw)]), oid),
+                )
             for kf in map_result.keyframes:
                 conn.execute(
-                    "UPDATE slam_keyframes SET position_xyz_json = ? WHERE map_id = ? AND keyframe_id = ?",
-                    (json.dumps([float(v) for v in kf.position_xyz]), map_id, kf.keyframe_id),
+                    "UPDATE slam_keyframes SET image_path=?,position_xyz_json = ? WHERE map_id = ? AND keyframe_id = ?",
+                    (kf.image_path, json.dumps([float(v) for v in kf.position_xyz]), map_id, kf.keyframe_id),
                 )
         return self.get_slam_map(map_id)  # type: ignore[return-value]
 
-    def save_auto_graph(
+    def save_auto_graph(self, *args, **kwargs):
+        with self.transaction():
+            return self._save_auto_graph(*args, **kwargs)
+
+    def _save_auto_graph(
         self,
         environment_id: str,
         map_id: str,
@@ -1324,8 +1379,10 @@ class StorageManager:
         if replace_auto:
             with self._connect() as conn:
                 conn.execute(
-                    "DELETE FROM connections WHERE environment_id = ? AND node_source = 'auto' AND confirmed = 0",
-                    (environment_id,),
+                    """DELETE FROM connections WHERE environment_id = ? AND node_source = 'auto' AND confirmed = 0
+                    AND source_id IN (SELECT location_id FROM locations WHERE map_id=?)
+                    AND target_id IN (SELECT location_id FROM locations WHERE map_id=?)""",
+                    (environment_id, map_id, map_id),
                 )
                 conn.execute(
                     "DELETE FROM locations WHERE environment_id = ? AND map_id = ? AND node_source = 'auto' AND confirmed = 0",
@@ -1366,6 +1423,7 @@ class StorageManager:
                 notes=edge.get("notes", ""),
                 node_source="auto",
                 confirmed=bool(edge.get("confirmed", False)),
+                disabled=bool(edge.get("disabled", False)),
                 actor_role=actor_role,
             )
 
@@ -1378,6 +1436,16 @@ class StorageManager:
                         "UPDATE slam_keyframes SET node_id = ? WHERE map_id = ? AND keyframe_id = ?",
                         (mapped_nid, map_id, kf_id),
                     )
+        meta = self.get_slam_map(map_id)
+        if meta:
+            path = Path(meta["map_dir"]) / "manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf8"))
+            for frame in manifest["keyframes"]:
+                if frame["keyframe_id"] in kf_map:
+                    frame["node_id"] = id_map[kf_map[frame["keyframe_id"]]]
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(manifest), encoding="utf8")
+            tmp.replace(path)
         return id_map
 
     def merge_locations(
@@ -1712,6 +1780,8 @@ class StorageManager:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("environment.json", env_json)
+            for ref in self.list_reference_images(environment_id=environment_id):
+                zf.write(ref["file_path"], "references/" + ref["image_id"] + ".png")
             zf.writestr(
                 "slam_metadata.json",
                 json.dumps({"slam_maps": slam_maps, "ocr_detections": ocr_rows, "floor_links": links}, indent=2),
@@ -1733,18 +1803,23 @@ class StorageManager:
     ) -> dict[str, Any]:
         """Restore an exported zip backup safely with path-traversal checks."""
         self._check_admin(actor_role)
-        with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
+        with self.transaction() as conn, zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
             names = zf.namelist()
             if "environment.json" not in names:
                 raise ValueError("Backup zip missing environment.json.")
             env_json = zf.read("environment.json").decode("utf-8")
-            created_env = self.import_environment_json(env_json, new_name=new_name, actor_role=actor_role)
+            meta = json.loads(zf.read("slam_metadata.json")) if "slam_metadata.json" in names else {}
+            if len(names) > 5000 or sum(i.file_size for i in zf.infolist()) > 1024**3:
+                raise ValueError("Backup too large")
+            maps = {m["map_id"]: "map_" + uuid.uuid4().hex for m in meta.get("slam_maps", [])}
+            nodes = {}
+            created_env = self.import_environment_json(env_json, new_name, actor_role, remap=nodes, maps=maps)
             env_id = created_env["environment_id"]
             if "slam_metadata.json" in names:
                 meta = json.loads(zf.read("slam_metadata.json").decode("utf-8"))
                 for m in meta.get("slam_maps", []):
                     old_mid = m["map_id"]
-                    new_mid = _slugify(f"{env_id}_{m.get('floor', 'ground')}", "map")
+                    new_mid = maps[old_mid]
                     target_dir = safe_resolve_under(self.maps_dir, new_mid)
                     target_dir.mkdir(parents=True, exist_ok=True)
                     prefix = f"maps/{old_mid}/"
@@ -1756,6 +1831,8 @@ class StorageManager:
                             dest.write_bytes(zf.read(member))
                     if (target_dir / "manifest.json").exists():
                         mres = load_map_artifacts(target_dir)
+                        for frame in mres.keyframes:
+                            frame.node_id = nodes.get(frame.node_id, "")
                         self.save_slam_map(
                             env_id,
                             m.get("floor", "Ground"),
@@ -1765,4 +1842,38 @@ class StorageManager:
                             map_id=new_mid,
                             actor_role=actor_role,
                         )
+                    else:
+                        raise ValueError("Missing map artifacts")
+            for ref in json.loads(env_json).get("reference_images", []):
+                path = "references/" + ref["image_id"] + ".png"
+                if path not in names:
+                    raise ValueError("Incomplete reference image backup")
+                im = cv2.imdecode(np.frombuffer(zf.read(path), np.uint8), cv2.IMREAD_COLOR)
+                self.add_reference_image(
+                    nodes[ref["location_id"]],
+                    cv2.cvtColor(im, cv2.COLOR_BGR2RGB),
+                    ref["angle_label"],
+                    ref["quality_score"],
+                    ref["keypoint_count"],
+                )
+            for old, new in maps.items():
+                self.save_ocr_detections(
+                    new, env_id, [r for r in meta.get("ocr_detections", []) if r["map_id"] == old], nodes, actor_role
+                )
+            for link in meta.get("floor_links", []):
+                conn.execute(
+                    "INSERT INTO floor_links VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        uuid.uuid4().hex,
+                        env_id,
+                        maps[link["source_map_id"]],
+                        nodes[link["source_node_id"]],
+                        maps[link["target_map_id"]],
+                        nodes[link["target_node_id"]],
+                        link["connection_type"],
+                        link["distance_m"],
+                        link["accessible"],
+                        _utc_now(),
+                    ),
+                )
             return created_env

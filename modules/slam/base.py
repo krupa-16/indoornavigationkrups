@@ -252,13 +252,15 @@ def load_map_artifacts(map_dir: str | Path) -> MapResult:
     keyframes: list[KeyframeData] = []
     with np.load(root / "orb_index.npz", allow_pickle=False) as orb_npz:
         for idx, meta in enumerate(manifest.get("keyframes", [])):
+            if not str(meta["keyframe_id"]).replace("_", "").replace("-", "").isalnum():
+                raise ValueError("Invalid keyframe ID")
             desc = orb_npz[f"desc_{idx}"]
             keyframes.append(
                 KeyframeData(
                     keyframe_id=meta["keyframe_id"],
                     frame_idx=int(meta["frame_idx"]),
                     timestamp_s=float(meta["timestamp_s"]),
-                    image_path=meta["image_path"],
+                    image_path=str(root / "keyframes" / (meta["keyframe_id"] + ".png")),
                     width=int(meta["width"]),
                     height=int(meta["height"]),
                     rotation_cw=np.asarray(meta["rotation_cw"], dtype=np.float64),

@@ -58,7 +58,7 @@ def extract_motion_keyframes(
             raise ValueError("Video has no readable frames or frame-rate metadata.")
 
         # Read at most ~4 frames per second of video to keep CPU sampling fast.
-        step = max(1, int(round(fps / 4.0)))
+        step = max(1, int(round(fps / 4.0)), math.ceil(total_frames / max_keyframes))
         keyframes: list[tuple[int, float, np.ndarray]] = []
         prev_gray: np.ndarray | None = None
         prev_pts: np.ndarray | None = None
@@ -124,6 +124,7 @@ def extract_motion_keyframes(
             )
 
         stats = {
+            "coverage": min(1.0, (keyframes[-1][0] + step) / total_frames),
             "fps": fps,
             "total_video_frames": total_frames,
             "sampled_frames": sampled_frames,
@@ -479,6 +480,10 @@ class PyColmapMapper(BaseMapper):
             )
 
         ref_w, ref_h = map_result.keyframes[0].width, map_result.keyframes[0].height
+        if abs((frame_rgb.shape[1] / frame_rgb.shape[0]) / (ref_w / ref_h) - 1) > 0.06:
+            return PoseResult(
+                False, None, None, 0.0, 0, 0, reason="Use the mapping camera orientation and aspect ratio."
+            )
         resized = (
             cv2.resize(frame_rgb, (ref_w, ref_h), interpolation=cv2.INTER_AREA)
             if frame_rgb.shape[:2] != (ref_h, ref_w)
@@ -528,6 +533,7 @@ class PyColmapMapper(BaseMapper):
         # Stage 2: Aggregate unique 2D-3D correspondences across top-k keyframes
         pts_2d: list[np.ndarray] = []
         pts_3d: list[np.ndarray] = []
+        used_points = set()
         seen_q_idx: set[int] = set()
         for _, _, kf_idx, good_matches in top_candidates:
             kf = map_result.keyframes[kf_idx]
@@ -536,7 +542,8 @@ class PyColmapMapper(BaseMapper):
                     continue
                 if m.trainIdx < len(kf.kp_to_point3d):
                     pt3d_idx = int(kf.kp_to_point3d[m.trainIdx])
-                    if 0 <= pt3d_idx < len(map_result.point_cloud.xyz):
+                    if 0 <= pt3d_idx < len(map_result.point_cloud.xyz) and pt3d_idx not in used_points:
+                        used_points.add(pt3d_idx)
                         seen_q_idx.add(m.queryIdx)
                         pts_2d.append(q_xy[m.queryIdx])
                         pts_3d.append(map_result.point_cloud.xyz[pt3d_idx])
@@ -611,6 +618,14 @@ class PyColmapMapper(BaseMapper):
         reproj_score = max(0.0, min(1.0, 1.0 - reproj_err / 8.0))
         conf = float(np.clip(0.55 * inlier_score + 0.25 * match_score + 0.20 * reproj_score, 0.0, 1.0))
 
+        inlier_xy = np.asarray(pts_2d, dtype=np.float32)[inliers_idx.ravel()]
+        if (
+            cv2.contourArea(cv2.convexHull(inlier_xy)) < ref_w * ref_h * 0.012
+            or not np.isfinite(pos_xyz).all()
+            or not np.isfinite(reproj_err)
+            or reproj_err > 5.0
+        ):
+            return PoseResult(False, None, None, 0.0, inlier_count, best_good, reason="Weak landmark geometry.")
         best_kf = map_result.keyframes[best_kf_idx]
         return PoseResult(
             localized=True,

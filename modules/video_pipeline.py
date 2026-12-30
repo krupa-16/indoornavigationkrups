@@ -108,40 +108,44 @@ def run_video_to_map_pipeline(
             floor=floor,
         )
 
-        saved_map = storage.save_slam_map(
-            environment_id=environment_id,
-            floor=floor,
-            map_result=map_result,
-            camera_id=camera_id,
-            scale_method=scale_method,
-            actor_role=actor_role,
-        )
-        id_map = storage.save_auto_graph(
-            environment_id=environment_id,
-            map_id=saved_map["map_id"],
-            graph_data=graph,
-            replace_auto=True,
-            actor_role=actor_role,
-        )
-        if ocr_detections:
-            storage.save_ocr_detections(
-                map_id=saved_map["map_id"],
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Cancelled")
+        with storage.transaction():
+            storage.publish_environment(environment_id, False, actor_role)
+            saved_map = storage.save_slam_map(
                 environment_id=environment_id,
-                detections=ocr_detections,
-                node_id_map=id_map,
+                floor=floor,
+                map_result=map_result,
+                camera_id=camera_id,
+                scale_method=scale_method,
                 actor_role=actor_role,
             )
+            id_map = storage.save_auto_graph(
+                environment_id=environment_id,
+                map_id=saved_map["map_id"],
+                graph_data=graph,
+                replace_auto=True,
+                actor_role=actor_role,
+            )
+            if ocr_detections:
+                storage.save_ocr_detections(
+                    map_id=saved_map["map_id"],
+                    environment_id=environment_id,
+                    detections=ocr_detections,
+                    node_id_map=id_map,
+                    actor_role=actor_role,
+                )
 
-        storage.record_history(
-            environment_id=environment_id,
-            event_type="slam_map_built",
-            status="ready",
-            details=(
-                f"Floor={floor}, engine={map_result.engine}, keyframes={len(map_result.keyframes)}, "
-                f"pts3d={len(map_result.point_cloud.xyz)}, nodes={len(graph['locations'])}, "
-                f"ocr={len(ocr_detections)}, doors={len(door_detections)}, calibrated={map_result.is_scale_calibrated}"
-            ),
-        )
+            storage.record_history(
+                environment_id=environment_id,
+                event_type="slam_map_built",
+                status="ready",
+                details=(
+                    f"Floor={floor}, engine={map_result.engine}, keyframes={len(map_result.keyframes)}, "
+                    f"pts3d={len(map_result.point_cloud.xyz)}, nodes={len(graph['locations'])}, "
+                    f"ocr={len(ocr_detections)}, doors={len(door_detections)}, calibrated={map_result.is_scale_calibrated}"
+                ),
+            )
 
     if progress_cb:
         progress_cb(1.0, "Map build complete.")

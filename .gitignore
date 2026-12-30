@@ -17,3 +17,7 @@ models/easyocr/
 data/
 .env
 .streamlit/secrets.toml
+web/node_modules/
+web/dist/
+.ruff_cache/
+.mypy_cache/

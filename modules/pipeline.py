@@ -205,6 +205,24 @@ def analyze_local_frame(
     nav_status = navigation.navigation_status(route, det_result["detections"])
     nav_steps = navigation.instructions_from_path(route)
     safety = navigation.assess_local_obstacle_safety(route, det_result["detections"], depth_result)
+    if (
+        free["source"] != "semantic segmentation"
+        or not use_detection
+        or warnings
+        or np.std(frame_rgb) < 12
+        or np.mean(frame_rgb) < 25
+        or np.mean(frame_rgb) > 235
+        or not start
+        or abs(start[0] - (grid_rows - 2)) > 3
+        or abs(start[1] - grid_cols // 2) > 3
+        or not goal
+        or goal[0] > grid_rows * 0.65
+    ):
+        if safety["severity"] == "clear" or not safety["obstacle_count"]:
+            safety.update(severity="unknown", status="Unverified", alert="Path visibility or detection insufficient.")
+            safety["warnings"].append(safety["alert"])
+            nav_status = {"status": "Unverified", "alert": safety["alert"]}
+            nav_steps = ["Check surroundings"]
     for warn in safety["warnings"]:
         if warn not in warnings:
             warnings.append(warn)

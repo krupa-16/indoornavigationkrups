@@ -240,7 +240,7 @@ def evaluate_live_navigation_progress(
             "floor"
         ) == dest_loc.get("floor")
         eff_arrival = arrival_threshold if indoor_map.is_scale_calibrated else min(0.5, arrival_threshold)
-        if same_floor and dist_to_dest <= eff_arrival:
+        if same_floor and dist_to_dest <= eff_arrival and nearest_node_id in planned_route[-2:]:
             return {
                 "status": "arrived",
                 "deviated": False,
@@ -251,79 +251,84 @@ def evaluate_live_navigation_progress(
                 "plan": indoor_map.plan_route(destination_id, destination_id, algorithm=algorithm),
             }
 
-    # Check continuous position distance to nearest edge on planned_route
-    off_corridor = False
-    if localized_position_xyz is not None and len(planned_route) >= 2:
-        px, py = float(localized_position_xyz[0]), float(localized_position_xyz[1])
-        min_seg_dist = float("inf")
-        for u, v in zip(planned_route, planned_route[1:]):
-            lu, lv = indoor_map.locations.get(u, {}), indoor_map.locations.get(v, {})
-            if None in (lu.get("x"), lu.get("y"), lv.get("x"), lv.get("y")):
-                continue
-            ax, ay = float(lu["x"]), float(lu["y"])
-            bx, by = float(lv["x"]), float(lv["y"])
-            abx, aby = bx - ax, by - ay
-            denom = abx * abx + aby * aby
-            t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / denom)) if denom > 1e-8 else 0.0
-            proj_x, proj_y = ax + t * abx, ay + t * aby
-            min_seg_dist = min(min_seg_dist, math.hypot(px - proj_x, py - proj_y))
-        eff_dev = deviation_threshold if indoor_map.is_scale_calibrated else max(1.0, deviation_threshold)
-        if math.isfinite(min_seg_dist) and min_seg_dist > eff_dev:
-            off_corridor = True
-
-    curr_node = nearest_node_id or planned_route[0]
-    if curr_node not in indoor_map.locations:
-        curr_node = planned_route[0]
-
-    if off_corridor or curr_node not in planned_route:
-        dev = indoor_map.check_route_deviation(
-            planned_route,
-            curr_node,
-            destination_id=destination_id,
-            algorithm=algorithm,
-            accessible_only=accessible_only,
-            avoid_stairs=avoid_stairs,
-            avoid_edges=avoid_edges,
-        )
-        plan = dev["plan"]
-        rem = float(plan["total_distance"]) if plan else 0.0
-        dirs = (
-            build_turn_instructions(indoor_map, plan["route"])
-            if plan and plan["found"]
-            else (plan["directions"] if plan else [])
-        )
-        if plan and dirs:
-            plan["directions"] = dirs
-        return {
-            "status": dev["status"],
-            "deviated": True,
-            "remaining_distance": rem,
-            "remaining_label": format_distance(rem, indoor_map.is_scale_calibrated),
-            "next_instruction": dirs[1] if len(dirs) > 1 else (dirs[0] if dirs else ""),
-            "message": dev["message"],
-            "plan": plan,
-        }
-
-    dev = indoor_map.check_route_deviation(
-        planned_route,
-        curr_node,
-        destination_id=destination_id,
-        algorithm=algorithm,
-        accessible_only=accessible_only,
-        avoid_stairs=avoid_stairs,
-        avoid_edges=avoid_edges,
+    curr = nearest_node_id or planned_route[0]
+    options = dict(
+        algorithm=algorithm, accessible_only=accessible_only, avoid_stairs=avoid_stairs, avoid_edges=avoid_edges
     )
+
+    def uncertain(message):
+        return dict(
+            status="lost",
+            deviated=True,
+            remaining_distance=None,
+            remaining_label="",
+            next_instruction=message,
+            message=message,
+            plan=None,
+        )
+
+    if curr not in indoor_map.locations:
+        return uncertain("Scan a known landmark.")
+    if localized_position_xyz is not None and curr in planned_route:
+        px, py = localized_position_xyz[:2]
+        floor = indoor_map.locations[curr].get("floor")
+        candidates = []
+        for i, (u, v) in enumerate(zip(planned_route, planned_route[1:])):
+            a, b = indoor_map.locations[u], indoor_map.locations[v]
+            if a["floor"] != floor or b["floor"] != floor or None in (a["x"], a["y"], b["x"], b["y"]):
+                continue
+            dx, dy = b["x"] - a["x"], b["y"] - a["y"]
+            if dx * dx + dy * dy < 1e-9:
+                continue
+            x, y = px - a["x"], py - a["y"]
+            t = max(0, min(1, (x * dx + y * dy) / (dx * dx + dy * dy)))
+            candidates.append((math.hypot(x - t * dx, y - t * dy), -i, t))
+        if candidates:
+            error, neg_i, t = min(candidates)
+            i = -neg_i
+            if error > deviation_threshold:
+                return uncertain("Off route. Scan a landmark to reroute.")
+            if t >= 0.999 and i + 2 < len(planned_route):
+                i += 1
+                t = 0
+            tail = planned_route[i:]
+            u, v = tail[:2]
+            if indoor_map.locations[u]["floor"] != indoor_map.locations[v]["floor"]:
+                t = 0
+            length = indoor_map.connections[u][v]
+            left = length * (1 - t)
+            if v == destination_id and dest_loc and dest_loc.get("x") is not None and dest_loc.get("y") is not None:
+                left = max(left, dist_to_dest)
+            rem = left + indoor_map.route_distance(tail[1:])
+            plan = indoor_map.check_route_deviation(planned_route, u, destination_id=destination_id, **options)["plan"]
+            dirs = build_turn_instructions(indoor_map, planned_route)
+            cue = dirs[i + 1].replace(f"{length:.1f} ", f"{left:.1f} ", 1)
+            if t > 0.15 and ", walk " in cue:
+                cue = "Walk " + cue.split(", walk ", 1)[1]
+            plan.update(total_distance=round(rem, 2), directions=[dirs[0], cue, *dirs[i + 2 :]])
+            return dict(
+                status="on_route",
+                deviated=False,
+                remaining_distance=round(rem, 2),
+                remaining_label=format_distance(rem, indoor_map.is_scale_calibrated),
+                next_instruction=cue,
+                message=cue,
+                plan=plan,
+            )
+        if curr == destination_id:
+            return uncertain("Confirm your position near the destination.")
+    if localized_position_xyz is not None and curr == destination_id:
+        return uncertain("Verify your position before arrival.")
+    dev = indoor_map.check_route_deviation(planned_route, curr, destination_id=destination_id, **options)
     plan = dev["plan"]
-    rem = float(plan["total_distance"]) if plan else 0.0
-    dirs = build_turn_instructions(indoor_map, plan["route"]) if plan and plan["found"] else []
-    if plan and dirs:
-        plan["directions"] = dirs
-    return {
-        "status": dev["status"],
-        "deviated": dev["deviated"],
-        "remaining_distance": rem,
-        "remaining_label": format_distance(rem, indoor_map.is_scale_calibrated),
-        "next_instruction": dirs[1] if len(dirs) > 1 else (dirs[0] if dirs else ""),
-        "message": dev["message"],
-        "plan": plan,
-    }
+    if not plan or not plan["found"]:
+        return dict(uncertain("No reachable route."), status="disconnected", plan=plan)
+    dirs = build_turn_instructions(indoor_map, plan["route"])
+    plan["directions"] = dirs
+    rem = plan["total_distance"]
+    return dict(
+        dev,
+        remaining_distance=rem,
+        remaining_label=format_distance(rem, indoor_map.is_scale_calibrated),
+        next_instruction=dirs[1] if len(dirs) > 1 else dev["message"],
+    )

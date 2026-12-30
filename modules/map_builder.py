@@ -344,6 +344,15 @@ def generate_navigation_graph(
 
     for i in range(1, len(kfs)):
         step_dist = float(np.linalg.norm(positions[i] - positions[i - 1]))
+        if any(
+            seg.status == "lost" and kfs[i - 1].frame_idx < seg.start_idx < kfs[i].frame_idx
+            for seg in map_result.tracking_segments
+        ):
+            prev_node_id = _add_node(f"Recovery {i}", "Corridor", positions[i], float(kfs[i].position_xyz[2]), kf_idx=i)
+            kf_to_node[kfs[i].keyframe_id] = prev_node_id
+            last_node_kf_idx = i
+            path_accum = 0.0
+            continue
         path_accum += step_dist
         is_last = i == len(kfs) - 1
 
@@ -527,6 +536,11 @@ def generate_navigation_graph(
             skip_if_near_categories={"Room", "Entrance / Exit"},
         )
 
+    by_id = {n["location_id"]: n for n in nodes}
+    if map_result.occupancy_grid:
+        for edge in edges:
+            if not traversable(map_result.occupancy_grid, by_id[edge["source_id"]], by_id[edge["target_id"]]):
+                edge.update(disabled=True, notes="Unverified crossing. Check the corridor before enabling.")
     for n in nodes:
         n.pop("_kf_idx", None)
 
@@ -535,3 +549,17 @@ def generate_navigation_graph(
         "connections": edges,
         "keyframe_node_map": kf_to_node,
     }
+
+
+def traversable(occ, a, b):
+    """Sample more finely than one grid cell, treating unobserved space as blocked."""
+    origin = np.asarray(occ["origin_xy"])
+    start, end = (np.array([[a["x"], a["y"]], [b["x"], b["y"]]]) - origin) / occ["resolution_m"]
+    grid = occ["grid"]
+    length = np.linalg.norm(end - start)
+    if not np.isfinite(length) or length > sum(grid.shape):
+        return False
+    x, y = np.floor(np.linspace(start, end, 2 + int(3 * length))).astype(int).T
+    return bool(
+        x.min() >= 0 and y.min() >= 0 and x.max() < grid.shape[1] and y.max() < grid.shape[0] and not grid[y, x].any()
+    )

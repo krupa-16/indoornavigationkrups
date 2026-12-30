@@ -410,33 +410,10 @@ def render_video_mapping_page(
                                 real_m,
                                 current_scale=m_res.scale_factor,
                             )
-                            ratio = sc_out.scale_factor / max(m_res.scale_factor, 1e-9)
                             apply_scale_to_map(m_res, sc_out.scale_factor, is_calibrated=True)
                             storage.update_slam_map_scale(
                                 sel_mid, m_res, scale_method="two_point_manual", actor_role=actor_role
                             )
-                            for loc in locs:
-                                if loc.get("map_id") == sel_mid or not loc.get("map_id"):
-                                    storage.update_location(
-                                        loc["location_id"],
-                                        x=float(loc["x"]) * ratio,
-                                        y=float(loc["y"]) * ratio,
-                                        z=(float(loc["z"]) * ratio) if loc.get("z") is not None else None,
-                                        actor_role=actor_role,
-                                    )
-                            for edge in storage.list_connections(env_id):
-                                storage.add_connection(
-                                    env_id,
-                                    edge["source_id"],
-                                    edge["target_id"],
-                                    distance=float(edge["distance"]) * ratio,
-                                    connection_type=edge["connection_type"],
-                                    bidirectional=edge["bidirectional"],
-                                    accessible=edge["accessible"],
-                                    notes=edge["notes"],
-                                    connection_id=edge["connection_id"],
-                                    actor_role=actor_role,
-                                )
                             st.success(sc_out.message)
                             st.rerun()
                         except Exception as exc:

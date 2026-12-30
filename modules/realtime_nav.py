@@ -478,7 +478,13 @@ class RealtimeNavigationController:
         uk_shoe_size: float = 8.0,
     ) -> None:
         with self._lock:
-            changed = destination_id != self.destination_id or algorithm != self.algorithm
+            changed = (
+                destination_id != self.destination_id
+                or algorithm != self.algorithm
+                or accessible_only != self.accessible_only
+                or avoid_stairs != self.avoid_stairs
+                or set(avoid_edges or ()) != self.avoid_edges
+            )
             self.destination_id = destination_id
             self.algorithm = algorithm
             self.accessible_only = accessible_only
@@ -491,7 +497,28 @@ class RealtimeNavigationController:
             self._state["destination_id"] = destination_id
             self._state["destination_name"] = str(dest_obj.get("name") or destination_id)
             if changed:
-                self._active_plan = None
+                src = self._state.get("location_id")
+                self._active_plan = (
+                    self.indoor_map.plan_route(
+                        src,
+                        destination_id,
+                        algorithm=algorithm,
+                        accessible_only=accessible_only,
+                        avoid_stairs=avoid_stairs,
+                        avoid_edges=avoid_edges,
+                    )
+                    if src
+                    else None
+                )
+                self._state.update(
+                    plan=self._active_plan,
+                    deviation=None,
+                    remaining_distance=None,
+                    remaining_label="",
+                    next_instruction="",
+                    heading_error_deg=None,
+                    route_status="replanning",
+                )
 
     def get_snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -773,6 +800,15 @@ class RealtimeNavigationController:
                     user_heading,
                 )
 
+            if not loc_res["localized"] or not loc_res.get("location_id"):
+                route_status = "lost"
+                next_instr = "Tracking lost. Scan a landmark."
+                head_err = rem_dist = dev_report = None
+                rem_label = eta_text = steps_text = ""
+            if local_obs and local_obs["safety"]["severity"] == "danger":
+                audio_event = "warning"
+                next_instr = "Stop. Check for obstacles."
+                head_err = None
             self._state = {
                 "frames_processed": self._frame_counter,
                 "localized": bool(loc_res["localized"]),
@@ -820,6 +856,8 @@ class RealtimeNavigationController:
     ) -> dict[str, Any]:
         """Advance pose via IMU/pedometer dead-reckoning between visual fixes."""
         with self._lock:
+            if not self.indoor_map.is_scale_calibrated:
+                raise ValueError("Step tracking requires metric calibration.")
             if stride_length_m is not None:
                 self.dead_reckoning.set_stride_length(stride_length_m)
             snap_dr = self.dead_reckoning.advance_steps(steps=steps, heading_deg=heading_deg)

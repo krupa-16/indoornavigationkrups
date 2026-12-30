@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import os
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
+DATA_DIR = Path(os.environ.get("INDNAV_DATA", BASE_DIR / "data")).resolve()
 DB_PATH = DATA_DIR / "navigation.db"
 IMAGES_DIR = DATA_DIR / "images"
 FEATURES_DIR = DATA_DIR / "features"

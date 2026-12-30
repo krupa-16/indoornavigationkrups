@@ -130,7 +130,7 @@ def render_3d_map_html(
         "user_heading": float(user_heading_deg or 0.0),
         "wall_height": 2.4 if indoor_map.is_scale_calibrated else 1.2,
     }
-    scene_json = json.dumps(scene_data)
+    scene_json = json.dumps(scene_data).replace("<", r"\u003c")
 
     return f"""
 <!DOCTYPE html>

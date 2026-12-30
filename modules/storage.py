@@ -1484,6 +1484,9 @@ class StorageManager:
                         bidirectional=bool(c["bidirectional"]),
                         accessible=bool(c["accessible"]),
                         notes=c["notes"],
+                        disabled=bool(c["disabled"]),
+                        confirmed=bool(c["confirmed"]),
+                        node_source=c["node_source"],
                         actor_role=actor_role,
                     )
             conn.execute(

@@ -1,485 +1,533 @@
-"""Main Streamlit application entrypoint for the AI-Powered Indoor Navigation System."""
+"""Single-origin website. Only explicitly published environments are public."""
 
-from __future__ import annotations
+import io
 
-import streamlit as st
+import math
+import os
+import secrets
+import shutil
+import threading
+import time
+import zipfile
+from collections import deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
 
-from config import CONFIG
-from modules.jobs import JobManager
-from modules.pipeline import COCO_CLASSES, DEFAULT_OBSTACLE_CLASSES
+import cv2
+import numpy as np
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response, UploadFile, Form, Depends
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps, UnidentifiedImageError
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from config import BASE_DIR, VIDEOS_DIR
 from modules.storage import StorageManager
-from modules.ui_mapping import render_video_mapping_page
-from modules.ui_pages import (
-    render_admin_dashboard,
-    render_analytics_history,
-    render_indoor_navigation,
-    render_map_manager,
-    render_obstacle_avoidance,
-    render_settings,
-    render_user_available_maps,
-)
+from modules.jobs import JobManager
+from modules.security import validate_video_upload, validate_image_upload
+from modules.video_pipeline import run_video_to_map_pipeline
+from modules.vis_3d import render_3d_map_html
+from modules.guidance import build_turn_instructions, estimate_walking_metrics
+from modules.calibration import calibrate_from_checkerboard_images
+from modules.scale import calibrate_scale_two_points, apply_scale_to_map, detect_aruco_scale
+from modules.web_vision import Vision, assets, invalidate
 
-st.set_page_config(
-    page_title="IndoorNav AI — Indoor Navigation System",
-    page_icon="🧭",
-    layout="wide",
-    initial_sidebar_state="auto",
-)
+sessions = {}
+attempts = {}
+jobs = JobManager(max_workers=1)
+vision = Vision()
+gate = threading.Lock()
 
-st.markdown(
-    """
-    <style>
-    :root {
-        --navy: #0F294A;
-        --royal: #1D4ED8;
-        --royal-hover: #1E40AF;
-        --light-blue: #EFF6FF;
-        --sky-border: #BFDBFE;
-        --surface: #FFFFFF;
-        --canvas: #F8FAFC;
-        --muted: #475569;
-    }
-    .stApp {
-        background: linear-gradient(180deg, #F0F6FF 0%, #F8FAFC 38%, #FFFFFF 100%);
-        color: var(--navy);
-        font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
-    }
-    .block-container, [data-testid="stMainBlockContainer"] {
-        padding-top: 1.25rem;
-        padding-left: 1.8rem;
-        padding-right: 1.8rem;
-        max-width: 1540px;
-    }
-    [data-testid="stSidebar"] {
-        background: #FFFFFF;
-        border-right: 1px solid #DBEAFE;
-    }
-    h1, h2, h3, h4 {
-        color: var(--navy) !important;
-        letter-spacing: -0.015em;
-    }
-    [data-testid="stMetric"] {
-        background: var(--surface);
-        border: 1px solid var(--sky-border);
-        border-radius: 14px;
-        padding: 16px 18px;
-        box-shadow: 0 4px 14px rgba(15, 41, 74, 0.05);
-        transition: transform 0.16s ease, box-shadow 0.16s ease;
-    }
-    [data-testid="stMetric"]:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 8px 22px rgba(29, 78, 216, 0.10);
-    }
-    [data-testid="stMetricValue"] {
-        color: var(--royal) !important;
-        font-weight: 700 !important;
-    }
-    [data-testid="stTabs"] button {
-        font-weight: 600;
-        color: var(--muted);
-    }
-    [data-testid="stTabs"] button[aria-selected="true"] {
-        color: var(--royal) !important;
-        border-bottom-color: var(--royal) !important;
-    }
-    .stButton > button[kind="primary"],
-    [data-testid="stFormSubmitButton"] > button[kind="primary"],
-    [data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"] {
-        background: linear-gradient(135deg, #1D4ED8 0%, #2563EB 100%) !important;
-        color: #FFFFFF !important;
-        border: none !important;
-        border-radius: 10px;
-        font-weight: 600;
-        box-shadow: 0 4px 12px rgba(29, 78, 216, 0.22);
-        transition: all 0.16s ease;
-    }
-    .stButton > button[kind="primary"] *,
-    [data-testid="stFormSubmitButton"] > button[kind="primary"] *,
-    [data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"] * {
-        color: #FFFFFF !important;
-    }
-    .stButton > button[kind="primary"]:hover,
-    [data-testid="stFormSubmitButton"] > button[kind="primary"]:hover,
-    [data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"]:hover {
-        background: linear-gradient(135deg, #1E40AF 0%, #1D4ED8 100%) !important;
-        color: #FFFFFF !important;
-        transform: translateY(-1px);
-    }
-    .stButton > button:not([kind="primary"]),
-    .stDownloadButton > button,
-    [data-testid="stFormSubmitButton"] > button:not([kind="primary"]):not([kind="primaryFormSubmit"]) {
-        background: #FFFFFF !important;
-        color: #0F294A !important;
-        border: 1px solid var(--sky-border) !important;
-        border-radius: 10px;
-        font-weight: 600;
-        transition: all 0.15s ease;
-    }
-    .stButton > button:not([kind="primary"]) *,
-    .stDownloadButton > button *,
-    [data-testid="stFormSubmitButton"] > button:not([kind="primary"]):not([kind="primaryFormSubmit"]) * {
-        color: #0F294A !important;
-    }
-    .stButton > button:not([kind="primary"]):hover,
-    .stDownloadButton > button:hover,
-    [data-testid="stFormSubmitButton"] > button:not([kind="primary"]):not([kind="primaryFormSubmit"]):hover {
-        background: var(--light-blue) !important;
-        border-color: var(--royal) !important;
-        color: var(--royal) !important;
-    }
-    .hero-banner {
-        background: linear-gradient(135deg, #0F294A 0%, #1D4ED8 68%, #2563EB 100%);
-        color: #FFFFFF;
-        border-radius: 18px;
-        padding: 26px 30px;
-        margin-bottom: 22px;
-        box-shadow: 0 10px 28px rgba(15, 41, 74, 0.14);
-    }
-    .hero-banner h1, .hero-banner h2, .hero-banner p {
-        color: #FFFFFF !important;
-        margin: 0;
-    }
-    .hero-badge {
-        display: inline-block;
-        background: rgba(255, 255, 255, 0.16);
-        border: 1px solid rgba(255, 255, 255, 0.28);
-        color: #E0F2FE;
-        font-size: 0.78rem;
-        font-weight: 600;
-        padding: 4px 12px;
-        border-radius: 999px;
-        margin-bottom: 10px;
-    }
-    .role-card {
-        background: #FFFFFF;
-        border: 1.5px solid #BFDBFE;
-        border-radius: 16px;
-        padding: 24px 26px;
-        box-shadow: 0 6px 20px rgba(15, 41, 74, 0.06);
-        transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
-        margin-bottom: 12px;
-    }
-    .role-card:hover {
-        border-color: #1D4ED8;
-        box-shadow: 0 12px 28px rgba(29, 78, 216, 0.12);
-        transform: translateY(-2px);
-    }
-    .role-pill {
-        display: inline-block;
-        background: #EFF6FF;
-        color: #1D4ED8;
-        border: 1px solid #BFDBFE;
-        border-radius: 999px;
-        font-size: 0.75rem;
-        font-weight: 700;
-        padding: 3px 10px;
-        letter-spacing: 0.04em;
-        margin-bottom: 10px;
-    }
-    .status-card {
-        background: #FFFFFF;
-        border: 1px solid #DBEAFE;
-        border-radius: 14px;
-        padding: 18px 20px;
-        line-height: 1.6;
-        box-shadow: 0 4px 12px rgba(15, 41, 74, 0.04);
-    }
-    .map-card {
-        background: #FFFFFF;
-        border: 1px solid #BFDBFE;
-        border-radius: 14px;
-        padding: 18px 20px;
-        box-shadow: 0 4px 14px rgba(15, 41, 74, 0.05);
-        margin-bottom: 14px;
-    }
-    .cue-banner {
-        background: linear-gradient(135deg, #EFF6FF 0%, #DBEAFE 100%);
-        border-left: 5px solid #1D4ED8;
-        border-radius: 12px;
-        padding: 14px 18px;
-        color: #0F294A;
-        font-weight: 600;
-        margin-bottom: 12px;
-    }
-    .small-note {
-        color: #64748B;
-        font-size: 0.88rem;
-    }
-    @media (max-width: 768px) {
-        .block-container { padding-top: 0.75rem; padding-left: 0.7rem; padding-right: 0.7rem; }
-        .stButton > button, .stDownloadButton > button {
-            min-height: 44px;
-            font-size: 0.95rem;
-        }
-        [data-testid="stMetric"] { padding: 12px; }
-        .hero-banner { padding: 18px 18px; }
-        h1 { font-size: 1.45rem !important; }
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
+
+@asynccontextmanager
+async def lifespan(app):
+    global db
+    db = StorageManager()
+    password = os.getenv("INDNAV_ADMIN_PASSWORD", "")
+    if not db.has_any_users():
+        if len(password) < 12 or password == "change-me-strong-password":
+            raise RuntimeError("Set a unique INDNAV_ADMIN_PASSWORD of at least 12 characters for first startup.")
+        db.create_user(os.getenv("INDNAV_ADMIN_USER", "admin"), password, "admin")
+    sessions.clear()
+    cv2.setNumThreads(2)
+    yield
+    sessions.clear()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(
+    TrustedHostMiddleware, allowed_hosts=os.getenv("INDNAV_HOSTS", "localhost,127.0.0.1,testserver").split(",")
 )
 
 
-@st.cache_resource(show_spinner=False)
-def get_storage() -> StorageManager:
-    return StorageManager()
+def fail(condition, message, status=400):
+    if condition:
+        raise HTTPException(status, message)
 
 
-@st.cache_resource(show_spinner=False)
-def get_job_manager() -> JobManager:
-    return JobManager(max_workers=2)
+def logged(req):
+    return sessions.get(req.cookies.get("indnav", ""), 0) > time.monotonic()
 
 
-storage = get_storage()
-jobs = get_job_manager()
+def admin(req: Request):
+    fail(not logged(req), "Sign in again.", 401)
 
 
-def _render_role_landing() -> None:
-    st.markdown(
-        """
-        <div class="hero-banner">
-            <div class="hero-badge">VISION-BASED INDOOR NAVIGATION SUITE</div>
-            <h1 style="font-size:2.0rem;font-weight:700;margin-bottom:6px;">IndoorNav AI Navigation System</h1>
-            <p style="font-size:1.0rem;opacity:0.92;">
-                Video-to-2D/3D indoor mapping with ORB/RANSAC camera pose estimation, YOLO landmark & obstacle detection,
-                interactive graph editing, and real-time A* shortest-path guidance.
-            </p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    st.info(
-        "**Academic Demonstration Mode:** Role selection is enabled without passwords for fast demonstration. "
-        "Admin and User workspaces remain cleanly separated, and backend Argon2id authentication (`modules/auth.py`) "
-        "is preserved for production deployment."
-    )
-
-    c_admin, c_user = st.columns(2, gap="large")
-    with c_admin:
-        st.markdown(
-            """
-            <div class="role-card">
-                <div class="role-pill">ADMIN WORKSPACE</div>
-                <h3 style="margin-top:0;margin-bottom:8px;">Map Builder & Building Manager</h3>
-                <p style="color:#475569;font-size:0.94rem;margin-bottom:14px;">
-                    Build, calibrate, edit, and publish indoor navigation maps from smartphone walkthrough videos.
-                </p>
-                <ul style="color:#0F294A;font-size:0.92rem;line-height:1.7;padding-left:18px;margin-bottom:4px;">
-                    <li>Upload & preview mobile walkthrough videos</li>
-                    <li>Generate 2D floor maps via ORB, RANSAC & Structure-from-Motion</li>
-                    <li>Edit rooms, doorways, edges & coordinates interactively</li>
-                    <li>Save, manage, export & publish maps for visitors</li>
-                </ul>
-            </div>
-            """,
-            unsafe_allow_html=True,
+@app.middleware("http")
+async def policy(req, call_next):
+    if req.method not in ("GET", "HEAD"):
+        if req.headers.get("x-indnav") != "1" or req.headers.get("sec-fetch-site") == "cross-site":
+            return JSONResponse({"detail": "Same-origin request required"}, 403)
+        limit = 501 if logged(req) else 4
+        if req.method != "DELETE" and (
+            not req.headers.get("content-length", "").isdigit() or int(req.headers["content-length"]) > limit * 1024**2
+        ):
+            return JSONResponse({"detail": "Invalid upload size"}, 413)
+    if req.url.path.startswith("/api/admin/") and not logged(req):
+        return JSONResponse({"detail": "Sign in required"}, 401)
+    res = await call_next(req)
+    res.headers["X-Content-Type-Options"] = "nosniff"
+    res.headers["Referrer-Policy"] = "no-referrer"
+    res.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()"
+    res.headers["X-Frame-Options"] = "SAMEORIGIN"
+    if req.url.path.startswith("/api/"):
+        res.headers["Cache-Control"] = "no-store"
+    if not req.url.path.endswith("/scene"):
+        res.headers["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; frame-ancestors 'self'; object-src 'none'; base-uri 'none'"
         )
-        if st.button("Enter Admin Workspace", type="primary", width="stretch", key="enter_admin_btn"):
-            st.session_state["demo_role"] = "admin"
-            st.session_state["active_page"] = "Admin Dashboard"
-            st.rerun()
-
-    with c_user:
-        st.markdown(
-            """
-            <div class="role-card">
-                <div class="role-pill">USER WORKSPACE</div>
-                <h3 style="margin-top:0;margin-bottom:8px;">Visitor Wayfinding & Live Guidance</h3>
-                <p style="color:#475569;font-size:0.94rem;margin-bottom:14px;">
-                    Navigate published indoor buildings using vision-assisted localization and shortest-path A* routing.
-                </p>
-                <ul style="color:#0F294A;font-size:0.92rem;line-height:1.7;padding-left:18px;margin-bottom:4px;">
-                    <li>Browse published building & floor maps</li>
-                    <li>Search rooms/facilities & compute shortest A* paths</li>
-                    <li>Start, Pause, Resume & Stop live navigation</li>
-                    <li>Access live camera with YOLO obstacle warnings & turn cues</li>
-                </ul>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        if st.button("Enter User Workspace", type="primary", width="stretch", key="enter_user_btn"):
-            st.session_state["demo_role"] = "user"
-            st.session_state["active_page"] = "Available Indoor Maps"
-            st.rerun()
-    st.stop()
+    return res
 
 
-demo_role: str | None = st.session_state.get("demo_role")
-if demo_role not in {"admin", "user"}:
-    _render_role_landing()
-assert demo_role is not None
-actor_role = demo_role
+@app.exception_handler(ValueError)
+async def invalid(request, exc):
+    return JSONResponse({"detail": str(exc)[:250]}, 422)
 
-# Admin sees all environments (Draft + Published); User sees Published environments only
-environments = storage.list_environments(published_only=(actor_role == "user"))
 
-with st.sidebar:
-    role_title = "Admin Workspace" if actor_role == "admin" else "User Navigation"
-    st.markdown(
-        f"""
-        <div style="background:#EFF6FF;border:1px solid #BFDBFE;border-radius:12px;padding:12px 14px;margin-bottom:10px;">
-            <div style="font-size:0.72rem;font-weight:700;color:#1D4ED8;letter-spacing:0.05em;">ACTIVE ROLE</div>
-            <div style="font-size:1.02rem;font-weight:700;color:#0F294A;">{role_title}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, str_max_length=160, str_strip_whitespace=True)
+
+
+class Login(BaseModel):
+    username: str = Field(max_length=80)
+    password: str = Field(max_length=256)
+
+
+@app.post("/api/login")
+def login(data: Login, req: Request, response: Response):
+    now = time.monotonic()
+    with gate:
+        recent = attempts.setdefault(req.client.host, deque())
+        while recent and recent[0] < now - 60:
+            recent.popleft()
+        fail(len(recent) >= 8, "Too many attempts. Try again in a minute.", 429)
+        recent.append(now)
+    user = db.authenticate_user(data.username, data.password)
+    fail(not user or user["role"] != "admin", "Invalid administrator credentials.", 401)
+    token = secrets.token_urlsafe(32)
+    with gate:
+        for k, v in list(sessions.items()):
+            if v <= now:
+                sessions.pop(k, None)
+        sessions[token] = now + 28800
+    response.set_cookie(
+        "indnav",
+        token,
+        httponly=True,
+        secure=req.url.scheme == "https" or os.getenv("INDNAV_HTTPS") == "1",
+        samesite="strict",
+        max_age=28800,
     )
-    if st.button("Switch Role / Home", width="stretch"):
-        st.session_state.pop("demo_role", None)
-        st.session_state.pop("active_page", None)
-        st.session_state.pop("_last_radio_page", None)
-        st.session_state.pop("sidebar_nav_radio", None)
-        st.rerun()
+    return {"admin": True}
 
-    st.divider()
-    st.markdown("#### Navigation Menu")
-    if actor_role == "admin":
-        nav_pages = [
-            "Admin Dashboard",
-            "Upload Video & Generate Map",
-            "Interactive Map Editor",
-            "Saved & Published Maps",
-            "Analytics & History",
-            "Settings",
-        ]
+
+@app.post("/api/logout")
+def logout(req: Request, response: Response):
+    sessions.pop(req.cookies.get("indnav", ""), None)
+    response.delete_cookie("indnav")
+    return {"admin": False}
+
+
+@app.get("/api/health")
+def health():
+    with db._connect() as conn:
+        conn.execute("SELECT 1 FROM environments LIMIT 1")
+    return {"ok": True, "detector": vision.detector}
+
+
+@app.get("/api/buildings")
+def buildings(req: Request):
+    return dict(
+        admin=logged(req),
+        buildings=db.list_environments(published_only=not logged(req)),
+        cameras=[{"id": c["camera_id"], "name": c["name"]} for c in db.list_camera_profiles()],
+        detector=vision.detector,
+    )
+
+
+def check(eid, req):
+    env = db.get_environment(eid)
+    fail(not env or not (env["is_published"] or logged(req)), "Building unavailable.", 404)
+    return env
+
+
+def own(record, eid):
+    fail(not record or record["environment_id"] != eid, "Item unavailable.", 404)
+    return record
+
+
+def draft(eid):
+    env = db.get_environment(eid)
+    fail(not env, "Unknown building.", 404)
+    fail(env["is_published"], "Unpublish before editing.", 409)
+    invalidate()
+    return env
+
+
+def problems(eid):
+    m = db.load_indoor_map(eid)
+    errors = []
+    if len(m.locations) < 2:
+        errors.append("Add at least two places.")
+    entrances = [k for k, n in m.locations.items() if "entrance" in n["category"].lower()]
+    if not entrances:
+        errors.append("Mark an entrance.")
+    if any(not n["confirmed"] or n["x"] is None or n["y"] is None for n in m.locations.values()):
+        errors.append("Review all places and set coordinates.")
+    if any(not e["confirmed"] for e in db.list_connections(eid)):
+        errors.append("Review every connection, including closed paths.")
+    codes = [n["qr_code"].upper() for n in m.locations.values() if n["qr_code"]]
+    if len(codes) != len(set(codes)):
+        errors.append("Use unique QR codes.")
+    seen = set()
+    todo = list(entrances[:1])
+    while todo:
+        u = todo.pop()
+        if u in seen:
+            continue
+        seen.add(u)
+        todo.extend(v for v in m.connections[u] if not m.edge_details[u, v]["disabled"])
+    if seen != set(m.locations):
+        errors.append("Connect all places to the entrance with open paths.")
+    return errors
+
+
+@app.get("/api/buildings/{eid}")
+def details(eid: str, req: Request):
+    env = check(eid, req)
+    priv = logged(req)
+    nodes = db.list_locations(eid)
+    if not priv:
+        for node in nodes:
+            node.pop("qr_code", None)
+    maps = db.list_slam_maps(eid)
+    for m in maps:
+        m.pop("map_dir")
+    return dict(
+        env=env,
+        nodes=nodes,
+        edges=db.list_connections(eid),
+        maps=maps,
+        calibrated=db.load_indoor_map(eid).is_scale_calibrated,
+        issues=problems(eid) if priv else [],
+        history=db.list_history(eid) if priv else [],
+        references=(
+            [
+                {k: r[k] for k in ("location_id", "image_id", "angle_label")}
+                for r in db.list_reference_images(environment_id=eid)
+            ]
+            if priv
+            else []
+        ),
+        signs=db.list_ocr_detections(eid) if priv else [],
+    )
+
+
+class Route(Input):
+    start: str
+    end: str = ""
+    nearest: Literal["", "exit", "elevator", "restroom"] = ""
+    accessible: bool = False
+    stairs: bool = False
+    algorithm: Literal["A*", "Dijkstra"] = "A*"
+    avoid: list[tuple[str, str]] = Field(default_factory=list, max_length=100)
+
+
+@app.post("/api/buildings/{eid}/route")
+def route(eid: str, data: Route, req: Request):
+    check(eid, req)
+    m = db.load_indoor_map(eid)
+    opts = dict(
+        algorithm=data.algorithm, accessible_only=data.accessible, avoid_stairs=data.stairs, avoid_edges=set(data.avoid)
+    )
+    end = data.end
+    if data.nearest:
+        end = m.find_nearest_by_category(data.start, (data.nearest,), **opts).get("destination_id")
+    plan = m.plan_route(data.start, end, **opts)
+    fail(not plan["found"], plan["message"], 422)
+    plan["directions"] = build_turn_instructions(m, plan["route"])
+    plan.update(estimate_walking_metrics(plan["total_distance"], m.is_scale_calibrated))
+    db.record_history(eid, "route", data.start, end, status="planned")
+    return plan
+
+
+@app.get("/api/buildings/{eid}/scene", response_class=HTMLResponse)
+def scene(
+    eid: str,
+    req: Request,
+    floor: str,
+    path: str = "",
+    x: float | None = None,
+    y: float | None = None,
+    heading: float | None = None,
+):
+    check(eid, req)
+    model, _ = assets(db, eid, floor)
+    return render_3d_map_html(
+        db.load_indoor_map(eid),
+        model,
+        path.split(",") if path else [],
+        (x, y) if x is not None and y is not None else None,
+        heading,
+        floor,
+    )
+
+
+def image(upload, limit=12):
+    data = upload.file.read(limit * 1024**2 + 1)
+    validate_image_upload(upload.filename or "", data, limit)
+    try:
+        with Image.open(io.BytesIO(data)) as raw:
+            fail(raw.width * raw.height > 16_000_000, "Image resolution too high.", 413)
+            return np.asarray(ImageOps.exif_transpose(raw).convert("RGB"))
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+        raise ValueError("Unreadable image")
+
+
+@app.post("/api/buildings/{eid}/frame")
+def analyze(eid: str, req: Request, file: UploadFile, settings: str = Form(..., max_length=12000)):
+    check(eid, req)
+    return vision.process(db, eid, image(file, 3), settings)
+
+
+manage = APIRouter(prefix="/api/admin", dependencies=[Depends(admin)])
+
+
+class Building(Input):
+    name: str = Field(min_length=1)
+    building_type: str = "College / University"
+
+
+@manage.post("/buildings")
+def create(data: Building):
+    return db.create_environment(**data.model_dump())
+
+
+@manage.delete("/{eid}/building")
+def remove(eid: str):
+    draft(eid)
+    return db.delete_environment(eid)
+
+
+@manage.post("/{eid}/publish")
+def publish(eid: str, value: bool):
+    with db.transaction():
+        if value:
+            errors = problems(eid)
+            fail(errors, " ".join(errors), 422)
+        invalidate()
+        return db.publish_environment(eid, value)
+
+
+class Node(Input):
+    name: str = Field(min_length=1)
+    floor: str = Field(min_length=1)
+    category: str
+    x: float = Field(ge=-100000, le=100000)
+    y: float = Field(ge=-100000, le=100000)
+    qr_code: str = ""
+    confirmed: bool = True
+
+
+@manage.post("/{eid}/nodes")
+def save_node(eid: str, data: Node, id: str = ""):
+    with db.transaction():
+        draft(eid)
+        if id:
+            old = own(db.get_location(id), eid)
+            fail(old["floor"] != data.floor and old["map_id"], "Cannot move a reconstructed node to another floor.")
+            return db.update_location(id, **data.model_dump())
+        mid = next((m["map_id"] for m in db.list_slam_maps(eid) if m["floor"] == data.floor), "")
+        return db.add_location(eid, map_id=mid, **data.model_dump())
+
+
+class Edge(Input):
+    source_id: str
+    target_id: str
+    distance: float = Field(gt=0, le=100000)
+    connection_type: Literal[
+        "corridor", "door", "stairs", "elevator", "ramp", "escalator", "walkway", "junction", "hallway"
+    ]
+    accessible: bool = True
+    bidirectional: bool = True
+    disabled: bool = False
+    confirmed: bool = True
+    notes: str = ""
+
+
+@manage.post("/{eid}/edges")
+def save_edge(eid: str, data: Edge):
+    with db.transaction():
+        draft(eid)
+        a, b = [own(db.get_location(i), eid) for i in (data.source_id, data.target_id)]
+        if a["floor"] != b["floor"]:
+            fail(data.connection_type not in ("stairs", "elevator", "ramp", "escalator"), "Specify a floor transition.")
+        if data.connection_type in ("stairs", "escalator"):
+            data.accessible = False
+        return db.add_connection(eid, **data.model_dump())
+
+
+@manage.delete("/{eid}/items/{kind}/{id}")
+def delete(eid: str, kind: Literal["nodes", "edges", "photos"], id: str):
+    with db.transaction():
+        draft(eid)
+        get, remove = {
+            "nodes": (db.get_location, db.delete_location),
+            "edges": (db.get_connection, db.delete_connection),
+            "photos": (db.get_reference_image, db.delete_reference_image),
+        }[kind]
+        own(get(id), eid)
+        return remove(id)
+
+
+@manage.post("/{eid}/merge")
+def merge(eid: str, remove: str, keep: str):
+    with db.transaction():
+        draft(eid)
+        a, b = [own(db.get_location(i), eid) for i in (remove, keep)]
+        fail(a["floor"] != b["floor"], "Select places on the same floor.")
+        return db.merge_locations(eid, remove, keep)
+
+
+@manage.post("/{eid}/photos")
+def reference(eid: str, id: str, file: UploadFile):
+    im = image(file)
+    with db.transaction():
+        draft(eid)
+        own(db.get_location(id), eid)
+        return {"id": db.add_reference_image(id, im)["image_id"]}
+
+
+@manage.post("/{eid}/sign")
+def confirm(eid: str, id: str, node: str, text: str):
+    with db.transaction():
+        draft(eid)
+        own(db.get_location(node), eid)
+        fail(not any(r["ocr_id"] == id for r in db.list_ocr_detections(eid)), "Unknown sign")
+        return db.confirm_ocr_detection(id, edited_text=text, nearest_node_id=node)
+
+
+@manage.post("/camera")
+def calibrate(files: list[UploadFile], name: str, square: float):
+    fail(not 5 <= len(files) <= 20 or not 0 < square < 1, "Use 5–20 photos and a square size in metres.")
+    result = calibrate_from_checkerboard_images([image(f) for f in files], square_size_m=square, camera_name=name)
+    fail(not result.success, result.message)
+    return db.save_camera_profile(result.intrinsics)
+
+
+@manage.post("/{eid}/scale")
+def scale(eid: str, mid: str, metres: float, a: str = "", b: str = ""):
+    draft(eid)
+    fail(not math.isfinite(metres) or not 0 < metres < 10000, "Invalid physical distance")
+    own(db.get_slam_map(mid), eid)
+    model = db.load_slam_map_result(mid)
+    if a and b:
+        nodes = [own(db.get_location(i), eid) for i in (a, b)]
+        fail(any(n["map_id"] != mid for n in nodes), "Select two places on the chosen map.")
+        result = calibrate_scale_two_points(*[(n["x"], n["y"]) for n in nodes], metres, model.scale_factor)
     else:
-        nav_pages = [
-            "Available Indoor Maps",
-            "Indoor Navigation",
-            "Live Camera & Object Detection",
-            "Analytics & History",
-        ]
+        result = detect_aruco_scale(model.keyframes, model.intrinsics, metres, current_scale=model.scale_factor)
+    fail(not result.success, result.message)
+    apply_scale_to_map(model, result.scale_factor)
+    with db.transaction():
+        draft(eid)
+        db.update_slam_map_scale(mid, model, result.method)
+    return {"message": result.message}
 
-    cur_page = st.session_state.get("active_page")
-    if cur_page not in nav_pages:
-        cur_page = nav_pages[0]
-        st.session_state["active_page"] = cur_page
 
-    # Sync sidebar radio whenever another button programmatically updates active_page
-    if cur_page != st.session_state.get("_last_radio_page"):
-        st.session_state["sidebar_nav_radio"] = cur_page
-
-    page = st.radio(
-        "Workspace Menu",
-        nav_pages,
-        index=nav_pages.index(cur_page),
-        label_visibility="collapsed",
-        key="sidebar_nav_radio",
-    )
-    st.session_state["active_page"] = page
-    st.session_state["_last_radio_page"] = page
-
-    st.divider()
-    st.markdown("#### Active Building Map")
-    active_env = None
-    if environments:
-        env_map = {env["environment_id"]: env for env in environments}
-        env_ids = list(env_map.keys())
-        default_idx = 0
-        saved_id = st.session_state.get("selected_env_id")
-        if saved_id in env_ids:
-            default_idx = env_ids.index(saved_id)
-        chosen_id = st.selectbox(
-            "Select Building",
-            env_ids,
-            index=default_idx,
-            format_func=lambda eid: (
-                f"{env_map[eid]['name']} ({'Published' if env_map[eid].get('is_published') else 'Draft'})"
-                if actor_role == "admin"
-                else f"{env_map[eid]['name']} ({env_map[eid]['building_type']})"
-            ),
-        )
-        st.session_state["selected_env_id"] = chosen_id
-        active_env = env_map[chosen_id]
-    else:
-        st.info("No published maps available yet." if actor_role == "user" else "No maps created yet.")
-
-    st.divider()
-    st.markdown("#### Computer Vision Settings")
-    use_detection = st.toggle("Enable YOLO detection", value=True)
-    confidence = st.slider("Detection confidence", 0.05, 0.95, float(CONFIG.default_confidence), 0.05)
-    filter_classes = st.toggle("Filter obstacle classes", value=True)
-    selected_classes = st.multiselect(
-        "Classes to keep",
-        COCO_CLASSES,
-        default=DEFAULT_OBSTACLE_CLASSES,
-        disabled=not filter_classes,
-    )
-    model_name = st.selectbox(
-        "YOLO weights",
-        ["yolov8n.pt", "yolo11n.pt"],
-        help="Uses YOLOv8 / YOLO11 pretrained weights for indoor object & landmark warnings.",
+@manage.get("/{eid}/backup")
+def backup(eid: str, kind: Literal["json", "zip"] = "zip"):
+    return Response(
+        db.create_backup_zip(eid) if kind == "zip" else db.export_environment_json(eid),
+        media_type="application/" + kind,
     )
 
-    if actor_role == "admin":
-        with st.expander("Advanced Vision & Grid"):
-            use_segmentation = st.toggle("Semantic free-space (SegFormer)", value=False)
-            use_depth = st.toggle("Relative depth (Depth Anything)", value=False)
-            local_algorithm = st.selectbox("Local Grid Planner", ["A*", "Dijkstra"])
-            grid_rows = st.slider("Grid rows", 16, 64, CONFIG.grid_rows, 4)
-            grid_cols = st.slider("Grid columns", 16, 80, CONFIG.grid_cols, 4)
-            diagonal = st.toggle("Allow diagonal grid moves", value=True)
-    else:
-        use_segmentation = False
-        use_depth = False
-        local_algorithm = "A*"
-        grid_rows = CONFIG.grid_rows
-        grid_cols = CONFIG.grid_cols
-        diagonal = True
 
-vision_settings = {
-    "use_detection": use_detection,
-    "confidence": confidence,
-    "selected_classes": selected_classes if filter_classes else None,
-    "model_name": model_name,
-    "use_segmentation": use_segmentation,
-    "use_depth": use_depth,
-    "local_algorithm": local_algorithm,
-    "grid_rows": grid_rows,
-    "grid_cols": grid_cols,
-    "diagonal": diagonal,
-}
+@manage.post("/restore")
+def restore(file: UploadFile):
+    data = file.file.read()
+    try:
+        with db.transaction():
+            env = (
+                db.import_backup_zip(data)
+                if data.startswith(b"PK")
+                else db.import_environment_json(data.decode("utf8"))
+            )
+            return db.publish_environment(env["environment_id"], False)
+    except (KeyError, TypeError, zipfile.BadZipFile, cv2.error, OSError) as exc:
+        raise ValueError("Incomplete or invalid map archive") from exc
 
-header_tag = "Admin Control Center" if actor_role == "admin" else "Visitor Indoor Navigation"
-st.markdown(
-    f"""
-    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;
-                background:#FFFFFF;border:1px solid #DBEAFE;border-radius:14px;padding:14px 20px;margin-bottom:14px;
-                box-shadow:0 3px 12px rgba(15,41,74,0.04);">
-        <div>
-            <span style="font-size:0.74rem;font-weight:700;color:#1D4ED8;letter-spacing:0.05em;">{header_tag.upper()}</span>
-            <h2 style="margin:2px 0 0 0;font-size:1.35rem;">{page}</h2>
-        </div>
-        <div style="font-size:0.85rem;color:#475569;">
-            Active Map: <b style="color:#0F294A;">{active_env['name'] if active_env else 'None selected'}</b>
-        </div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
 
-if actor_role == "admin":
-    if page == "Admin Dashboard":
-        render_admin_dashboard(storage, active_env)
-    elif page == "Upload Video & Generate Map":
-        render_video_mapping_page(storage, jobs, active_env, actor_role)
-    elif page == "Interactive Map Editor":
-        render_map_manager(storage, active_env, actor_role=actor_role, default_tab=2)
-    elif page == "Saved & Published Maps":
-        render_map_manager(storage, active_env, actor_role=actor_role, default_tab=0)
-    elif page == "Analytics & History":
-        render_analytics_history(storage, active_env, vision_settings)
-    elif page == "Settings":
-        render_settings(storage, vision_settings, actor_role=actor_role)
-else:
-    if page == "Available Indoor Maps":
-        render_user_available_maps(storage)
-    elif page == "Indoor Navigation":
-        render_indoor_navigation(storage, active_env, vision_settings)
-    elif page == "Live Camera & Object Detection":
-        render_obstacle_avoidance(vision_settings)
-    elif page == "Analytics & History":
-        render_analytics_history(storage, active_env, vision_settings)
+@manage.post("/{eid}/video")
+def video(eid: str, file: UploadFile, floor: str, camera: str = "", ocr: bool = False, marker: float = 0):
+    draft(eid)
+    fail(not floor.strip() or any(m["floor"] == floor for m in db.list_slam_maps(eid)), "Use a new floor name.")
+    fail(any(j["status"] in ("queued", "running") for j in jobs.list_jobs()), "Another mapping task is running.", 409)
+    fail(file.size is None or file.size > 500 * 1024**2, "Maximum video size is 500 MB.", 413)
+    name = validate_video_upload(file.filename or "", file.file.read(128))
+    file.file.seek(0)
+    VIDEOS_DIR.mkdir(exist_ok=True, parents=True)
+    dest = VIDEOS_DIR / (secrets.token_hex(16) + Path(name).suffix)
+    with dest.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+    vid = db.record_walkthrough_video(eid, name, dest, file.size / 1024**2)
+
+    def task(report, cancel):
+        try:
+            result = run_video_to_map_pipeline(
+                db,
+                eid,
+                dest,
+                floor=floor,
+                camera_id=camera,
+                aruco_marker_size_m=marker,
+                run_ocr=ocr,
+                progress_cb=report,
+                cancel_event=cancel,
+            )
+            invalidate()
+            db.update_walkthrough_video_status(vid["video_id"], "ready")
+            return {k: v for k, v in result.items() if k != "map"}
+        except Exception:
+            db.update_walkthrough_video_status(vid["video_id"], "failed")
+            raise
+
+    return {"id": jobs.submit(f"Map {floor}", task)}
+
+
+@manage.get("/jobs/{id}")
+def job(id: str):
+    return jobs.get(id)
+
+
+@manage.delete("/jobs/{id}")
+def cancel(id: str):
+    return jobs.cancel(id)
+
+
+app.include_router(manage)
+dist = BASE_DIR / "web" / "dist"
+if dist.is_dir():
+    app.mount("/", StaticFiles(directory=dist, html=True), name="website")

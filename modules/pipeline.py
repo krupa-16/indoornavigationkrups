@@ -114,7 +114,6 @@ def check_runtime_capabilities() -> dict[str, Any]:
     has_ultralytics = importlib.util.find_spec("ultralytics") is not None
     has_transformers = importlib.util.find_spec("transformers") is not None
     has_torch = importlib.util.find_spec("torch") is not None
-    has_webrtc = importlib.util.find_spec("streamlit_webrtc") is not None and importlib.util.find_spec("av") is not None
     has_pycolmap = importlib.util.find_spec("pycolmap") is not None
     has_easyocr = importlib.util.find_spec("easyocr") is not None
     has_paddleocr = importlib.util.find_spec("paddleocr") is not None
@@ -136,7 +135,6 @@ def check_runtime_capabilities() -> dict[str, Any]:
         "yolo": has_ultralytics,
         "segmentation": has_torch and has_transformers,
         "depth": has_torch and has_transformers,
-        "webrtc": has_webrtc,
         "cuda": cuda_available,
         "device": "CUDA GPU" if cuda_available else "CPU",
     }

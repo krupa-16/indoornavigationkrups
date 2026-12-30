@@ -13,3 +13,8 @@ models/easyocr/
 .mypy_cache/
 .ruff_cache/
 .mplconfig/
+
+.env
+web/node_modules
+web/dist
+*.pem

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from datetime import datetime, timedelta, timezone
 import ipaddress
 from pathlib import Path
@@ -110,7 +111,7 @@ def print_ascii_qr(url: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Start Indoor Navigation over LAN HTTPS for mobile testing.")
-    parser.add_argument("--port", type=int, default=8501, help="HTTPS port (default: 8501)")
+    parser.add_argument("--port", type=int, default=8000, help="HTTPS port (default: 8000)")
     parser.add_argument("--ip", type=str, default="", help="Override LAN IPv4 address")
     parser.add_argument("--regen", action="store_true", help="Regenerate local TLS certificate")
     parser.add_argument("--dry-run", action="store_true", help="Generate cert, print URL/QR, and exit")
@@ -124,7 +125,7 @@ def main() -> int:
     print("=" * 64)
     print(f"Mobile HTTPS URL : {url}")
     print(f"Certificate      : {cert_path}")
-    print("Note: On phone, accept the self-signed certificate prompt once,")
+    print("Note: On phone, trust the local certificate only on test devices,")
     print("then grant Camera + Motion/Compass permissions when asked.")
     print("=" * 64)
     print_ascii_qr(url)
@@ -132,23 +133,9 @@ def main() -> int:
     if args.dry_run:
         return 0
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "streamlit",
-        "run",
-        str(repo_root / "app.py"),
-        "--server.address",
-        "0.0.0.0",
-        "--server.port",
-        str(args.port),
-        "--server.headless",
-        "true",
-        "--server.sslCertFile",
-        str(cert_path),
-        "--server.sslKeyFile",
-        str(key_path),
-    ]
+    os.environ["INDNAV_HOSTS"] = "localhost,127.0.0.1," + lan_ip
+    cmd = [sys.executable, "-m", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", str(args.port),
+           "--ssl-certfile", str(cert_path), "--ssl-keyfile", str(key_path)]
     return int(subprocess.call(cmd, cwd=str(repo_root)))
 
 

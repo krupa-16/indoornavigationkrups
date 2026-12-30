@@ -10,7 +10,6 @@ from typing import Any, Sequence
 import cv2
 import numpy as np
 
-from modules.camera import build_mobile_video_constraints, get_webrtc_rtc_configuration
 from modules.dead_reckoning import StepDeadReckoning, nearest_node_to_xy
 from modules.door_detector import DoorDetection, detect_doors_in_frame, draw_door_detections
 from modules.guidance import (
@@ -944,39 +943,3 @@ class RealtimeNavigationController:
             snap = dict(self._state)
             doors = list(self._last_doors)
         return draw_realtime_nav_hud(frame_rgb, snap, doors=doors, indoor_map=self.indoor_map)
-
-
-def render_realtime_webrtc_navigator(
-    controller: RealtimeNavigationController,
-    key: str = "realtime-indoor-navigator",
-    use_detection: bool = False,
-    confidence: float = 0.35,
-    facing_mode: str = "environment",
-    desired_playing_state: bool | None = True,
-):
-    """Stream browser webcam continuously through RealtimeNavigationController with live HUD."""
-    try:
-        import av
-        from streamlit_webrtc import webrtc_streamer
-    except ImportError as exc:
-        raise RuntimeError("Install streamlit-webrtc and av to stream live browser video.") from exc
-
-    def video_frame_callback(frame):
-        bgr = frame.to_ndarray(format="bgr24")
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        controller.process_frame(
-            rgb, force=False, run_obstacles=True, run_doors=True, use_detection=use_detection, confidence=confidence
-        )
-        hud_rgb = controller.render_hud_frame(rgb)
-        out_bgr = cv2.cvtColor(hud_rgb, cv2.COLOR_RGB2BGR)
-        return av.VideoFrame.from_ndarray(out_bgr, format="bgr24")
-
-    return webrtc_streamer(
-        key=f"{key}-{facing_mode}",
-        video_frame_callback=video_frame_callback,
-        rtc_configuration=get_webrtc_rtc_configuration(),
-        media_stream_constraints=build_mobile_video_constraints(facing_mode),
-        desired_playing_state=desired_playing_state,
-        video_html_attrs={"autoPlay": True, "playsInline": True, "muted": True},
-        async_processing=True,
-    )

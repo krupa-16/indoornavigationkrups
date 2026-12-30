@@ -130,16 +130,6 @@ class PersistentWebcamReader:
             self._cap = None
 
 
-def webrtc_available() -> bool:
-    try:
-        import av  # noqa: F401
-        import streamlit_webrtc  # noqa: F401
-
-        return True
-    except ImportError:
-        return False
-
-
 def get_webrtc_rtc_configuration() -> dict[str, Any]:
     """Return ICE server config for browser WebRTC (override via INDNAV_ICE_SERVERS_JSON)."""
     raw = os.environ.get("INDNAV_ICE_SERVERS_JSON", "").strip()
@@ -164,47 +154,3 @@ def build_mobile_video_constraints(facing_mode: str = "environment") -> dict[str
         },
         "audio": False,
     }
-
-
-def render_live_webrtc(
-    confidence: float = 0.35,
-    camera_index: int = 0,
-    enabled: bool = True,
-    model_name: str = "yolo11n.pt",
-    classes=None,
-    facing_mode: str = "environment",
-):
-    """Start browser camera streaming; frames pass through YOLO when its extra is installed."""
-    try:
-        import av
-        from streamlit_webrtc import webrtc_streamer
-    except ImportError as exc:
-        raise RuntimeError("Install the live-camera extras with pip install -r requirements-live.txt.") from exc
-
-    def video_frame_callback(frame):
-        import cv2
-
-        if not enabled:
-            return frame
-        bgr = frame.to_ndarray(format="bgr24")
-        try:
-            from .detection import detect_objects
-            from .visualization import draw_detections
-
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            result = detect_objects(rgb, confidence=confidence, classes=classes, model_name=model_name)
-            rgb = draw_detections(rgb, result["detections"])
-            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        except (RuntimeError, ImportError):
-            pass
-        return av.VideoFrame.from_ndarray(bgr, format="bgr24")
-
-    return webrtc_streamer(
-        key=f"navigation-camera-{camera_index}-{facing_mode}",
-        video_frame_callback=video_frame_callback,
-        rtc_configuration=get_webrtc_rtc_configuration(),
-        media_stream_constraints=build_mobile_video_constraints(facing_mode),
-        desired_playing_state=True,
-        video_html_attrs={"autoPlay": True, "playsInline": True, "muted": True},
-        async_processing=True,
-    )

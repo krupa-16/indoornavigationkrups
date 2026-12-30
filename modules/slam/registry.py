@@ -4,11 +4,9 @@ from __future__ import annotations
 
 from modules.slam.base import BaseMapper
 from modules.slam.pycolmap_mapper import PyColmapMapper
-from modules.slam.stella_vslam_mapper import StellaVSLAMMapper
 
 MAPPER_CLASSES: dict[str, type[BaseMapper]] = {
     "pycolmap": PyColmapMapper,
-    "stella_vslam": StellaVSLAMMapper,
 }
 
 

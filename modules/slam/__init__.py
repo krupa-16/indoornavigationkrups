@@ -12,7 +12,6 @@ from modules.slam.base import (
 )
 from modules.slam.pycolmap_mapper import PyColmapMapper, extract_motion_keyframes
 from modules.slam.registry import get_mapper, list_available_engines
-from modules.slam.stella_vslam_mapper import StellaVSLAMMapper
 
 __all__ = [
     "BaseMapper",
@@ -21,7 +20,6 @@ __all__ = [
     "PointCloudData",
     "PoseResult",
     "PyColmapMapper",
-    "StellaVSLAMMapper",
     "TrackingSegment",
     "extract_motion_keyframes",
     "get_mapper",

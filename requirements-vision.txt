@@ -5,3 +5,4 @@ torchvision>=0.17
 transformers>=4.45
 safetensors>=0.4
 
+easyocr==1.7.2

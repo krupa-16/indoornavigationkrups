@@ -28,7 +28,7 @@ class BackgroundJob:
 
 
 class JobManager:
-    """Manages background SLAM/OCR jobs so Streamlit remains responsive."""
+    """Manages background SLAM/OCR jobs so the API remains responsive."""
 
     def __init__(self, max_workers: int = 2) -> None:
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="indnav_worker")
